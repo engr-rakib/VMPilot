@@ -410,16 +410,28 @@ build_hardening_script() {
       [[ "$k" =~ ^[[:space:]]*# ]] && continue
       [[ -z "${k// }" ]] && continue
       k="$(echo "$k" | tr -d ' ')"
-      # Strip inline comment if any
-      v="${v%%#*}"
-      # Trim leading/trailing whitespace
-      v="$(echo "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-      # Strip surrounding quotes if present
-      if [[ "$v" =~ ^\"(.*)\"$ ]]; then
-        v="${BASH_REMATCH[1]}"
-      elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
-        v="${BASH_REMATCH[1]}"
+      # Trim leading whitespace
+      v="$(echo "$v" | sed -e 's/^[[:space:]]*//')"
+      # Quoted values: preserve '#' (and everything) inside the quotes;
+      # only unquoted trailing content is treated as an inline comment.
+      if [[ "$v" =~ ^\" ]]; then
+        v="${v#\"}"
+        v="${v%%\"*}"
+      elif [[ "$v" =~ ^\' ]]; then
+        v="${v#\'}"
+        v="${v%%\'*}"
+      else
+        v="${v%%#*}"
+        v="$(echo "$v" | sed -e 's/[[:space:]]*$//')"
       fi
+      # Strip ALL leading and trailing quotes (both " and ') repeatedly,
+      # so malformed double-quoted values like ""Temp@123" can never recur.
+      while [[ "$v" =~ ^[\"\'] ]] || [[ "$v" =~ [\"\']$ ]]; do
+        v="${v#\"}"; v="${v#'}"; v="${v%\"}"; v="${v%'}"
+      done
+      # Escape any inner double quotes so the generated DEFAULT_*="..." line
+      # is always valid bash.
+      v="${v//\"/\\\"}"
       case "$k" in
         DEFAULT_SUDO_ADMIN_USERS)    _defaults_env+="DEFAULT_SUDO_ADMIN_USERS=\"$v\""$'\n' ;;
         DEFAULT_SUDO_ADMIN_PASSWORD) _defaults_env+="DEFAULT_SUDO_ADMIN_PASSWORD=\"$v\""$'\n' ;;
@@ -881,7 +893,11 @@ lan_up() {
       fi
       pstep deploy-vm checks done
     else
-      warn "hardening unreachable/failed (SSH key?) — run manually: sudo bash /etc/vmpilot/hardening.sh"
+      _hard_rc=$?
+      _hard_err="$("${_SSH_ARR[@]}" "ubuntu@${_ip}" "tail -n 20 /var/log/vmpilot-hardening.log" 2>/dev/null || true)"
+      warn "hardening failed (exit code: ${_hard_rc}) — run manually: sudo bash /etc/vmpilot/hardening.sh"
+      echo "  --- remote stderr tail ---"
+      echo "${_hard_err}" | sed 's/^/  /'
       # Host-side status marker: the VM exists but is UNHARDENED. deploy-sync
       # R2 must not treat it as done — clear with: hardening re-run (deploy
       # --lan-up) or manual run, which rm's this file on success.
