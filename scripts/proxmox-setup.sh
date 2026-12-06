@@ -118,6 +118,7 @@ list_vcenters() {
     case "$v" in .* ) continue ;; esac
     [ -f "${d}.platform-creds" ] && continue
     [ -f "${d}credentials.tfvars" ] || [ -f "${d}vcenter.tfvars" ] || continue
+    grep -qE '^platform[[:space:]]*=[[:space:]]*"proxmox"' "${d}vcenter.tfvars" 2>/dev/null || continue
     echo "$v"
   done
 }
@@ -668,26 +669,59 @@ pve_api() { # $1=path (e.g. /version), extra curl args after --
   else
     auth_args=(-H "Cookie: PVEAuthCookie=${PVE_AUTH_COOKIE}" -H "CSRFPreventionToken: ${PVE_CSRF}")
   fi
-  curl -sk --max-time 15 "${auth_args[@]}" "$@" "$url" 2>/dev/null
+  local resp http_code curl_status
+  resp=$(curl -skS --max-time 15 -w $'\n__PVE_HTTP_STATUS:%{http_code}' "${auth_args[@]}" "$@" "$url" 2>/dev/null) || curl_status=$?
+  curl_status="${curl_status:-0}"
+  http_code="${resp##*__PVE_HTTP_STATUS:}"
+  resp="${resp%$'\n'__PVE_HTTP_STATUS:*}"
+  if [ "$curl_status" -ne 0 ]; then
+    warn "Unable to reach Proxmox API at ${SERVER}:${PVE_PORT} (curl exit ${curl_status})."
+    return "$curl_status"
+  fi
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    warn "Proxmox API rejected the session (HTTP ${http_code})."
+    return 1
+  fi
+  if [ "$http_code" != "200" ]; then
+    warn "Proxmox API returned HTTP ${http_code}."
+    return 1
+  fi
+  printf '%s' "$resp"
 }
 
 pve_auth() {
   if [ "$PVE_AUTH_MODE" = "token" ]; then
     [ -n "$PVE_TOKEN_ID" ] && [ -n "$PVE_TOKEN_SECRET" ] && return 0
+    warn "Proxmox token credentials are incomplete."
     return 1
   fi
-  [ -n "$USER" ] && [ -n "$PASSWORD" ] || return 1
+  [ -n "$USER" ] && [ -n "$PASSWORD" ] || { warn "Proxmox username or password is empty."; return 1; }
   local realm="${USER##*@}"
   local userpart="${USER%@*}"
   [ "$realm" = "$USER" ] && { userpart="$USER"; realm="pam"; }
-  local resp
-  resp=$(curl -sk --max-time 15 -X POST \
+  local resp http_code curl_status
+  resp=$(curl -skS --max-time 15 -w $'\n__PVE_HTTP_STATUS:%{http_code}' -X POST \
     --data-urlencode "username=${userpart}@${realm}" \
     --data-urlencode "password=${PASSWORD}" \
-    "https://${SERVER}:${PVE_PORT}/api2/json/access/ticket" 2>/dev/null) || return 1
+    "https://${SERVER}:${PVE_PORT}/api2/json/access/ticket" 2>/tmp/vmpilot-pve-auth-error) || curl_status=$?
+  curl_status="${curl_status:-0}"
+  http_code="${resp##*__PVE_HTTP_STATUS:}"
+  resp="${resp%$'\n'__PVE_HTTP_STATUS:*}"
+  if [ "$curl_status" -ne 0 ]; then
+    warn "Unable to reach Proxmox API at ${SERVER}:${PVE_PORT} (curl exit ${curl_status}); entering manual inventory mode."
+    return 1
+  fi
+  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+    warn "Proxmox authentication rejected credentials (HTTP ${http_code}); entering manual inventory mode."
+    return 1
+  fi
+  if [ "$http_code" != "200" ]; then
+    warn "Proxmox authentication API returned HTTP ${http_code}; entering manual inventory mode."
+    return 1
+  fi
   PVE_AUTH_COOKIE=$(jq -r '.data.ticket // empty' <<< "$resp" 2>/dev/null) || true
   PVE_CSRF=$(jq -r '.data.CSRFPreventionToken // empty' <<< "$resp" 2>/dev/null) || true
-  [ -n "$PVE_AUTH_COOKIE" ]
+  [ -n "$PVE_AUTH_COOKIE" ] || { warn "Proxmox authentication response did not contain a session ticket."; return 1; }
 }
 
 pve_discover_inventory() {
@@ -699,7 +733,7 @@ pve_discover_inventory() {
   info "Proxmox API connected — auto-discovering cluster inventory"
 
   local ver_resp
-  ver_resp=$(pve_api "/version") || ver_resp=""
+  ver_resp=$(pve_api "/version") || { warn "Proxmox API discovery failed after authentication; enter inventory manually."; PVE_READY=false; return 0; }
   PVE_VERSION=$(jq -r '(.data.release // "PVE") + " " + (.data.version // "")' <<< "$ver_resp" 2>/dev/null | sed -E 's/[[:space:]]+/ /g; s/ $//' || echo "PVE")
 
   local cs_resp
@@ -768,11 +802,12 @@ DATASTORES=("${D_DATASTORES[@]}"); NETWORKS=("${D_NETWORKS[@]}"); POOLS=("${D_PO
 [ "${#POOLS[@]}" -eq 0 ] && [ -n "$RP" ] && POOLS=("$RP")
 
 # Datacenter: NEW uses the discovered cluster name; EDIT keeps the stored one.
+DC="${D_DC:-}"
 if [ "$IS_NEW" = "1" ] && [ -n "$PVE_CLUSTER_NAME" ]; then
   DC="$PVE_CLUSTER_NAME"
   info "Datacenter: ${DC} (auto — cluster identity)"
-elif [ -z "$DC" ]; then
-  ask "  Datacenter" DC "$D_DC"
+elif [ -z "${DC:-}" ]; then
+  ask_required "  Datacenter" DC "${D_DC:-pve}"
 fi
 
 # Auto-fill from live discovery when lists are empty (NEW only).
