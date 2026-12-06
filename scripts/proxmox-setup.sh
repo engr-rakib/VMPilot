@@ -140,8 +140,8 @@ list_orphans() {
 }
 
 # NOTE: orphan cleanup was removed — orphaned deploy/ dirs are NEVER deleted.
-# Same platform re-onboarded hole auto-adopt hoy (configs + tfstate + history
-# intact). See the menu info lines above.
+# Re-onboarding the same platform adopts existing configs, state, and history.
+# See the menu information above.
 
 # Write a commented per-env override template (values commented → inherit top-level).
 # secure/<dir>/<env>/vcenter.tfvars — uncomment + set a key to override the TOP-LEVEL
@@ -469,6 +469,10 @@ D_DS=""; D_NET=""; D_TPL=""
 D_RP=""
 D_DOMAIN=""; D_GW=""; D_NM="24"; D_DNS=(); D_BASEIP=""
 D_TOKEN_ID=""; D_TOKEN_SECRET=""; D_PVE_PORT=""
+D_CLUSTERS=(); D_TEMPLATES=(); D_DATASTORES=(); D_NETWORKS=(); D_POOLS=()
+D_HOSTS_BLOCK=""
+SUBNET_NAMES=(); declare -A SUBNET_GW=() SUBNET_NM=() SUBNET_START=() SUBNET_END=() SUBNET_DNS=()
+declare -A NET_HOST_NODE=()
 
 _SVD="$(vdir_for secure "$VCENTER")"
 _PFCRED="${_SVD}/credentials.tfvars"
@@ -477,7 +481,7 @@ if [ -f "$_PFCRED" ] && [ -f "${_SVD}/vcenter.tfvars" ]; then
   sops -d "$_PFCRED" > "$SRC/credentials.tfvars" 2>/dev/null || true
   cp "${_SVD}/vcenter.tfvars" "$SRC/vcenter.tfvars" 2>/dev/null || true
   if [ -s "$SRC/credentials.tfvars" ]; then
-    source <(grep -E '^(proxmox_server|proxmox_user|proxmox_password|proxmox_token_id|proxmox_token_secret|proxmox_port)[[:space:]]*=' "$SRC/credentials.tfvars" | sed 's/ *= */=/' | grep -v 'proxmox_token_secret')
+    source <(grep -E '^(proxmox_server|proxmox_user|proxmox_password|proxmox_token_id|proxmox_token_secret|proxmox_port)[[:space:]]*=' "$SRC/credentials.tfvars" | sed 's/ *= */=/')
     D_SERVER="${proxmox_server:-$D_SERVER}"; D_USER="${proxmox_user:-$D_USER}"; D_PASS="${proxmox_password:-}"
     D_TOKEN_ID="${proxmox_token_id:-}"; D_TOKEN_SECRET="${proxmox_token_secret:-}"; D_PVE_PORT="${proxmox_port:-}"
   fi
@@ -553,7 +557,7 @@ if [ -f "$_PFCRED" ] && [ -f "${_SVD}/vcenter.tfvars" ]; then
       [ -n "$_node" ] && NET_HOST_NODE["$_name"]="$_node"
     done < <(sed -n '/^network_hosts[[:space:]]*=/,/^}/p' "$SRC/vcenter.tfvars")
   fi
-  # existing hosts{} inner lines (live refresh fail korle preserve — never wipe).
+  # Preserve existing hosts{} lines when live refresh fails.
   D_HOSTS_BLOCK=""
   if [ -s "$SRC/vcenter.tfvars" ] && grep -qE '^hosts[[:space:]]*=' "$SRC/vcenter.tfvars" 2>/dev/null; then
     D_HOSTS_BLOCK=$(sed -n '/^hosts[[:space:]]*=/,/^}/p' "$SRC/vcenter.tfvars" 2>/dev/null | sed '1d;$d' || true)
@@ -718,6 +722,7 @@ pve_discover_inventory() {
   done < <(jq -r '.data[]? | select(.type == "qemu") | "\(.name // "vmid-\(.vmid)")|\(.template // false)"' <<< "$res_resp" 2>/dev/null || true)
 
   PVE_DATASTORES=(); PVE_NETWORKS=()
+  declare -A PVE_BRIDGE_GATEWAYS=() PVE_BRIDGE_NETMASKS=() PVE_BRIDGE_CIDRS=()
   local _first="${PVE_NODES[0]:-}"
   if [ -n "$_first" ]; then
     local st_resp net_resp
@@ -730,12 +735,21 @@ pve_discover_inventory() {
     done < <(jq -r '.data[]? | select(.content != "backup") | .storage' <<< "$st_resp" 2>/dev/null || true)
 
     net_resp=$(pve_api "/nodes/${_first}/network") || net_resp="[]"
-    while IFS= read -r _n; do
+    while IFS='|' read -r _n _gw _cidr _nm; do
       [ -n "$_n" ] || continue
       local _ex=0 _e
       for _e in "${PVE_NETWORKS[@]:-}"; do [ "$_e" = "$_n" ] && _ex=1; done
       [ "$_ex" = "0" ] && PVE_NETWORKS+=("$_n")
-    done < <(jq -r '.data[]? | select(.type == "bridge" or .type == "OVSBridge" or (.iface // "" | startswith("vmbr"))) | .iface' <<< "$net_resp" 2>/dev/null || true)
+      [ -n "$_gw" ] && PVE_BRIDGE_GATEWAYS["$_n"]="$_gw"
+      [ -n "$_cidr" ] && PVE_BRIDGE_CIDRS["$_n"]="$_cidr"
+      [ -n "$_nm" ] && PVE_BRIDGE_NETMASKS["$_n"]="$_nm"
+      [ -z "${D_GW:-}" ] && [ -n "$_gw" ] && D_GW="$_gw"
+      [ "${D_NM:-24}" = "24" ] && [ -n "$_nm" ] && D_NM="$_nm"
+    done < <(jq -r '.data[]? | select(.type == "bridge" or .type == "OVSBridge" or (.iface // "" | startswith("vmbr"))) | [.iface, (.gateway // ""), (.cidr // ""), (.mask // "")] | @tsv' <<< "$net_resp" 2>/dev/null | while IFS=$'\t' read -r _n _gw _cidr _mask; do
+      _nm="$_mask"
+      if [ -z "$_nm" ] && [[ "$_cidr" == */* ]]; then _nm="${_cidr##*/}"; fi
+      printf '%s|%s|%s|%s\n' "$_n" "$_gw" "$_cidr" "$_nm"
+    done)
   fi
 }
 
@@ -859,7 +873,7 @@ if [ "$IS_NEW" = "1" ]; then
     fi
   done
   [ -n "$GW" ] || GW="$D_GW"
-  [ -n "$NM" ] || NM="${D_NM:-24}"
+  [ "$NM" = "24" ] && [ "${D_NM:-24}" != "24" ] && NM="$D_NM"
   [ "${#DNS[@]}" -gt 0 ] || DNS=("${D_DNS[@]}")
   [ -n "$BASEIP" ] || BASEIP="$D_BASEIP"
   [ -n "$DOMAIN" ] || DOMAIN="$D_DOMAIN"
@@ -1090,7 +1104,7 @@ dns_servers = [$(printf '"%s", ' "${DNS[@]}" | sed 's/, $//')]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # NODE-WISE INVENTORY (refreshed from live PVE API at every save — §4a).
-# Live fail korle ager block preserve hoy (kokhono wipe na).
+# Preserve the previous block when live discovery fails.
 # ─────────────────────────────────────────────────────────────────────────────
 hosts = {
 ${HOSTS_BLOCK:-${D_HOSTS_BLOCK:-  # "node-01" = { ip = "192.168.1.11", datastores = ["local-lvm"], networks = ["vmbr0"] }}

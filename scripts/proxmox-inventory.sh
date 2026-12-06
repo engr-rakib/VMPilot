@@ -165,7 +165,7 @@ case "$MODE" in
   list)
     case "${POS[0]:-}" in
       dc|datacenter) LIST_KEY=dc; printf '%s\n' "$DC" ;;
-      cluster|clusters) LIST_KEY=cluster; mapfile -t a < <(jq -r '.[]?.name' <<<"$cluster_json"; printf '%s\n' "${CACHED_CLUSTERS[@]:-}"); ;;
+      cluster|clusters) LIST_KEY=cluster; jq -r '.[]?.name' <<<"$cluster_json"; printf '%s\n' "${CACHED_CLUSTERS[@]:-}" ;;
       template|templates) LIST_KEY=template; jq -r '.[]? | select(.template == true) | .name' <<<"$resources_json" ;;
       datastore|datastores) LIST_KEY=datastore; printf '%s\n' "${STORAGE[@]}" ;;
       network|networks) LIST_KEY=network; printf '%s\n' "${BRIDGES[@]}" ;;
