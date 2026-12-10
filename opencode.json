@@ -5,8 +5,8 @@
   "lsp": true,
   "formatter": true,
   "compaction": {
-    "auto": true,
-    "prune": false
+    "auto": false,
+    "prune": true
   },
   "provider": {
     "omniroute": {
@@ -14,11 +14,10 @@
       "name": "OmniRoute",
       "options": {
         "baseURL": "http://192.168.20.20:20128/v1",
-        "apiKey": "sk-4bdbca290b714a28-91bd95-5e466549"
+        "apiKey": "sk-4bdbca290b714a28-67d3b4-7d370f6e"
       },
       "models": {
-
-         "hermes-omni": {
+        "hermes-omni": {
           "name": "OmniRoute Combo (hermes-omni)",
           "tool_call": true,
           "limit": {
@@ -34,7 +33,6 @@
             "output": 32768
           }
         }
-       
       }
     },
     "hermes-api": {
