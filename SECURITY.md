@@ -10,7 +10,7 @@
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately to
-**<security-contact-email>** (placeholder — replace with the maintainer's
+**rakibcse47@gmail.com**
 monitored security contact before publishing). Do not open a public issue
 for security reports.
 
