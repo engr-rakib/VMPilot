@@ -159,6 +159,7 @@ Five layers, one config file. You only ever touch **L1** — everything below is
 │ L3  ORCHESTRATION - Terraform >= 1.6                               │
 │ main.tf for_each · module.vm · IPAM (external data source)         │
 │ check{ duplicate IP } · per-vCenter+env isolated state files       │
+│ + terraform/proxmox/ & terraform/openshift/ isolated roots         │
 ├────────────────────────────────────────────────────────────────────┤
 │ L4  VSPHERE - vmware/vsphere provider + govc                       │
 │ clone template · datastore/LVM · network · guestinfo injection     │
@@ -574,9 +575,11 @@ VMPilot separates execution by platform. A target's platform is detected from `p
 
 The vSphere root is legacy and keeps `provider "vsphere"` and `var.vsphere_password`. Proxmox/OpenShift roots must never load that provider. `deploy-vm.sh` and `destroy.sh` now source `scripts/lib/platform.sh`, use the platform root/state, pass `-input=false`, and scope Proxmox/OpenShift with `target_vms` (quoted `-target` resource addresses are rejected for these `for_each` resources). `sops-decrypt.sh` writes per-platform auto tfvars and `--clean` only removes the current platform's files.
 
+What ships in this repo: `terraform/proxmox/` (bpg/proxmox `~> 0.61` + external IPAM data source, `proxmox_virtual_environment_vm` clones) and `terraform/openshift/` (hashicorp/kubernetes, KubeVirt `VirtualMachine`/`DataVolume`/cloud-init Secret via `kubernetes_manifest`). These roots are **not at vSphere parity** — vSphere remains the proven path; treat the other two as routing-complete roots whose live apply still depends on inventory prerequisites above.
+
 Known fixed issues: missing optional credential keys no longer abort decryption; `#` inside quoted passwords is preserved; auto-tfvars paths are resolved relative to the active root; Proxmox/OpenShift no longer pass invalid `-target` strings.
 
-Real Proxmox apply is still blocked until `node_name` and a numeric `template_vm_id` are present and a template exists; the live inventory used for this work shows node `pv1`/cluster `pve` but no VM/template records. See [docs/MULTI-PLATFORM-ROUTING.md](docs/MULTI-PLATFORM-ROUTING.md), [docs/TERRAFORM-ROOTS.md](docs/TERRAFORM-ROOTS.md), and [docs/OPERATIONS-LIFECYCLE.md](docs/OPERATIONS-LIFECYCLE.md).
+Real Proxmox apply is still blocked until `node_name` and a numeric `template_vm_id` are present and a template exists in inventory. Public operator detail: [guides/02-vcenter-onboarding-and-multi-provider.md](guides/02-vcenter-onboarding-and-multi-provider.md) and [guides/08-day2-sync-resize-and-safe-teardown.md](guides/08-day2-sync-resize-and-safe-teardown.md). (The internal `docs/` notes on routing/roots/lifecycle are **not** in this public repo.)
 
 ---
 
@@ -609,7 +612,16 @@ Real Proxmox apply is still blocked until `node_name` and a numeric `template_vm
 ## 📞 Support & Documentation
 
 - **Feature-Wise User & Operator Guides:** [`guides/README.md`](guides/README.md)
+  - [`guides/01-architecture-and-connections.md`](guides/01-architecture-and-connections.md) — architecture & network connections
+  - [`guides/02-vcenter-onboarding-and-multi-provider.md`](guides/02-vcenter-onboarding-and-multi-provider.md) — vCenter onboarding & multi-provider setup
+  - [`guides/03-environments-common-vars-and-policies.md`](guides/03-environments-common-vars-and-policies.md) — environments, common variables & policies
+  - [`guides/04-vm-config-ipam-and-lvm-storage.md`](guides/04-vm-config-ipam-and-lvm-storage.md) — VM config, IPAM & LVM storage
+  - [`guides/05-test-plan-build-and-deploy.md`](guides/05-test-plan-build-and-deploy.md) — test / plan / build / deploy pipeline
+  - [`guides/06-os-hardening-and-compliance.md`](guides/06-os-hardening-and-compliance.md) — OS hardening & compliance probes
+  - [`guides/07-rbac-users-groups-and-auditing.md`](guides/07-rbac-users-groups-and-auditing.md) — RBAC, users, groups & auditing
+  - [`guides/08-day2-sync-resize-and-safe-teardown.md`](guides/08-day2-sync-resize-and-safe-teardown.md) — day-2 sync, resize & safe teardown
 - **Requirements & installation:** [`REQUIREMENTS.md`](REQUIREMENTS.md)
+- **Security policy & reporting:** [`SECURITY.md`](SECURITY.md)
 - **Encrypted credentials guide:** [`secure/README.md`](secure/README.md)
 - **S3 remote-state backend:** [`backends/s3/README.md`](backends/s3/README.md)
 
