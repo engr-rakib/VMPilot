@@ -73,6 +73,26 @@ TF_DIR="${ROOT_DIR}/terraform"
 vdir_for() {
   local _r="${ROOT_DIR:-.}"; if [ -d "${_r}/$1/${2##*_}/$2" ]; then echo "$1/${2##*_}/$2"; else echo "$1/$2"; fi
 }
+# Platform routing: Proxmox/OpenShift destroy through their own Terraform roots.
+source "${SCRIPT_DIR}/lib/platform.sh"
+PLATFORM="$(platform_detect "$VCENTER")"
+PLATFORM_ROOT="$(platform_root "$PLATFORM")"
+TF_DIR="${ROOT_DIR}/${PLATFORM_ROOT}"
+STATE_FILE="${TF_DIR}/terraform.${VCENTER}.${ENV}.tfstate"
+case "$PLATFORM" in
+  proxmox) PLATFORM_TARGETS=("proxmox_virtual_environment_vm[\"${VM_NAME}\"]") ;;
+  openshift) PLATFORM_TARGETS=("module.vm[\"${VM_NAME}\"]") ;;
+  *) PLATFORM_TARGETS=("module.vm[\"${VM_NAME}\"]") ;;
+esac
+info "Platform: ${PLATFORM} — root: ${PLATFORM_ROOT} — state: ${STATE_FILE#${ROOT_DIR}/}"
+DECRYPT_SCRIPT="${SCRIPT_DIR}/sops-decrypt.sh"
+PLATFORM_AUTO_TF="$(platform_auto_tfvars "$VCENTER" "$ENV" "$PLATFORM")"
+cleanup() {
+  if [ "${KEEP_CREDS:-false}" = false ] && [ -f "$DECRYPT_SCRIPT" ]; then
+    bash "$DECRYPT_SCRIPT" "$VCENTER" "$ENV" --clean >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
 ENV_DIR="${ROOT_DIR}/$(vdir_for deploy "$VCENTER")/${ENV}"
 # Runtime per-env state (markers — under .cache/state, not tfvars).
 state_dir_for "$VCENTER" "$ENV" "$ENV_DIR"
@@ -86,12 +106,27 @@ for f in "${ENV_DIR}"/vm-${VM_NAME}_*.tfvars; do
   [ -f "$f" ] && CONFIG_FILE="$f"
 done
 
-[ -f "$STATE_FILE" ] || die "State file not found: terraform/$(basename "$STATE_FILE")"
+if [ ! -f "$STATE_FILE" ]; then
+  if [ "$MODE" = "plan" ]; then
+    warn "No state file: ${STATE_FILE#${ROOT_DIR}/} — nothing to destroy."
+    pstep destroy resolve skip "no-state"
+    pstep destroy pipeline skip "no-state"
+    exit 0
+  fi
+  die "State file not found: ${STATE_FILE#${ROOT_DIR}/}"
+fi
 
 # ─── Confirm the VM is actually tracked in state ──────────────────────────
-VM_RESOURCE='module.vm["'"${VM_NAME}"'"].vsphere_virtual_machine.this'
-IPAM_RESOURCE='data.external.next_free_ip["'"${VM_NAME}"'"]'
-TRACKED="$(terraform -chdir="$TF_DIR" state list -state="${STATE_FILE}" 2>/dev/null | grep -E "module\.vm\[\"${VM_NAME}\"\]" || true)"
+if [ "$PLATFORM" = "vsphere" ]; then
+  VM_RESOURCE='module.vm["'"${VM_NAME}"'"].vsphere_virtual_machine.this'
+else
+  if [ "$PLATFORM" = "proxmox" ]; then
+    VM_RESOURCE="proxmox_virtual_environment_vm[\"${VM_NAME}\"]"
+  else
+    VM_RESOURCE="module.vm[\"${VM_NAME}\"]"
+  fi
+fi
+TRACKED="$(terraform -chdir="$TF_DIR" state list -state="${STATE_FILE}" 2>/dev/null | grep -F "$VM_RESOURCE" || true)"
 if [ -z "$TRACKED" ] && [ -z "$CONFIG_FILE" ]; then
   die "VM '${VM_NAME}' is not in state and has no config file — nothing to destroy."
 fi
@@ -117,6 +152,15 @@ fi
 # ─── Confirm / dry-run ────────────────────────────────────────────────────
 if [ "$MODE" = "plan" ]; then
   echo ""
+  if [ "$PLATFORM" != "vsphere" ]; then
+    warn "DRY RUN — no changes made. Would destroy via ${PLATFORM_ROOT}:"
+    echo "  - terraform apply -destroy with target_vms=[\"${VM_NAME}\"]"
+    echo "  State: ${STATE_FILE#${ROOT_DIR}/}"
+    [ -n "$CONFIG_FILE" ] && { [ "$KEEP_CONFIG" = false ] && echo "  Delete config: ${CONFIG_FILE#${ROOT_DIR}/}" || echo "  Keep config: ${CONFIG_FILE#${ROOT_DIR}/}"; }
+    for _phase in resolve state-rm config-delete markers-clean; do pstep destroy "$_phase" skip "plan-mode"; done
+    pstep destroy pipeline skip "plan-mode"
+    exit 0
+  fi
   warn "DRY RUN — no changes made. Would:"
   [ -n "$TRACKED" ] && { echo "  1. Backup state file"; echo "  2. Remove ${VM_RESOURCE#module.vm[\"]} from Terraform state"; }
   echo "  3. govc vm.destroy \"${VM_NAME}\" in vCenter"
@@ -150,6 +194,68 @@ if [ "$ASSUME_YES" = false ]; then
       if [[ "${delcfg:-}" =~ ^[Yy] ]]; then KEEP_CONFIG=false; fi
     fi
   fi
+fi
+
+# ─── Platform branch: Proxmox/OpenShift destroy through Terraform ────────
+if [ "$PLATFORM" != "vsphere" ]; then
+  if [ "$MODE" = "plan" ]; then
+    echo ""
+    warn "DRY RUN — no changes made. Would destroy via ${PLATFORM_ROOT}:"
+    echo "  - terraform apply -destroy with target_vms=[\"${VM_NAME}\"]"
+    echo "  State: ${STATE_FILE#${ROOT_DIR}/}"
+    [ -n "$CONFIG_FILE" ] && { [ "$KEEP_CONFIG" = false ] && echo "  Delete config: ${CONFIG_FILE#${ROOT_DIR}/}" || echo "  Keep config: ${CONFIG_FILE#${ROOT_DIR}/}"; }
+    for _phase in resolve state-rm config-delete markers-clean; do pstep destroy "$_phase" skip "plan-mode"; done
+    pstep destroy pipeline skip "plan-mode"
+    exit 0
+  fi
+
+  if [ -f "$DECRYPT_SCRIPT" ]; then
+      bash "$DECRYPT_SCRIPT" "$VCENTER" "$ENV" >/dev/null || {
+        error "Credential decryption failed — state + config KEPT."
+        pstep destroy resolve fail "credential-decryption-failed"
+        pstep destroy pipeline fail "credential-decryption-failed"
+        exit 1
+      }
+    fi
+
+    _tf_var_args=()
+    if [ -n "${PLATFORM_AUTO_TF:-}" ] && [ -f "$PLATFORM_AUTO_TF" ]; then
+      _auto_rel="$(realpath --relative-to="$TF_DIR" "$PLATFORM_AUTO_TF" 2>/dev/null || printf '%s' "${PLATFORM_AUTO_TF#${ROOT_DIR}/}")"
+      _tf_var_args+=( -var-file="$_auto_rel" )
+    fi
+    # Scope to this VM through the root's target_vms filter (no -target).
+    _tf_var_args+=( -var="target_vms=[\"${VM_NAME}\"]" )
+
+    if [ -n "${PLATFORM_TARGETS:-}" ]; then
+      pstep destroy state-backup done "terraform-destroy"
+      ok "Destroying ${PLATFORM} VM via ${PLATFORM_ROOT}..."
+      if terraform -chdir="$TF_DIR" apply -destroy -auto-approve -input=false \
+        -state="$STATE_FILE" "${_tf_var_args[@]}" 2>&1 | tee "/tmp/vmpilot-destroy-${PLATFORM}.log"; then
+      ok "Terraform destroy complete: ${VM_NAME}"
+      pstep destroy vcenter-destroy done "terraform"
+    else
+      error "Terraform destroy failed — state + config KEPT. See /tmp/vmpilot-destroy-${PLATFORM}.log"
+      pstep destroy vcenter-destroy fail "terraform-destroy-failed"
+      pstep destroy pipeline fail "terraform-destroy-failed"
+      exit 1
+    fi
+  else
+    warn "No ${PLATFORM} resources found in ${STATE_FILE#${ROOT_DIR}/} — nothing to destroy."
+    pstep destroy vcenter-destroy skip "not-in-state"
+  fi
+
+  if [ "$KEEP_CONFIG" = false ] && [ -n "$CONFIG_FILE" ]; then
+    rm -f "$CONFIG_FILE"
+    ok "Config file removed: ${CONFIG_FILE#${ROOT_DIR}/}"
+  else
+    [ -n "$CONFIG_FILE" ] && ok "Config kept: ${CONFIG_FILE#${ROOT_DIR}/}"
+  fi
+  rm -f "${STATE_DIR}/.hardening-${VM_NAME}.failed" "${ENV_DIR}/.hardening-${VM_NAME}.failed" 2>/dev/null || true
+  pstep destroy state-rm done "terraform"
+  pstep destroy config-delete skip "kept-or-deleted"
+  pstep destroy markers-clean done
+  pstep destroy pipeline done
+  exit 0
 fi
 
 # ─── Step 0: backup the state file ────────────────────────────────────────
@@ -274,7 +380,7 @@ if [ -n "$TRACKED" ]; then
   ok "Removing from Terraform state: module.vm[\"${VM_NAME}\"]"
   pstep destroy state-rm start
   terraform -chdir="$TF_DIR" state rm -state="${STATE_FILE}" \
-    "${VM_RESOURCE}" ${IPAM_RESOURCE} >/dev/null 2>&1 || \
+    "${VM_RESOURCE}" ${IPAM_RESOURCE:-} >/dev/null 2>&1 || \
     terraform -chdir="$TF_DIR" state rm -state="${STATE_FILE}" "${VM_RESOURCE}" >/dev/null
 
   # Prune any stale destroyed VM entries from root outputs in state file
@@ -299,6 +405,14 @@ try:
         filt = [n for n in orig if n in active]
         if len(filt) != len(orig):
             outs['vm_names']['value'] = filt
+            # Keep tuple type length == value length. Pruning only the value
+            # (old behavior) left a longer tuple type behind and corrupted
+            # the state — next plan panicked in go-cty unmarshalTuple
+            # (serial 717). List-typed outputs need no adjustment.
+            _t = outs['vm_names'].get('type')
+            if isinstance(_t, list) and _t and _t[0] == 'tuple':
+                _elem = _t[1][0] if len(_t) > 1 and isinstance(_t[1], list) and _t[1] else "string"
+                outs['vm_names']['type'] = ["tuple", [_elem] * len(filt)]
             mod = True
     if mod:
         with open(sf, 'w') as f:

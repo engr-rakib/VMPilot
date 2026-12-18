@@ -1196,7 +1196,7 @@ for h in hosts:
           [ -n "$_pgw" ] && SUBNET_GW["$_pg"]="$_pgw"
         fi
         [ -z "$_pgw" ] && { warn "no gateway — skipped"; unset _pgrps 2>/dev/null; continue; }
-        read -rp "    please provide vm network ip distribution ipam range (ex: 192.168.100.106-166) = " _rg
+        read -rp "    please provide vm network ip distribution ipam range (ex: 192.0.2.106-166) = " _rg
         if [ -n "$_rg" ]; then
           IFS='|' read -r _ib _ie <<<"$(split_range "$_rg")"
           [ -n "$_ib" ] && SUBNET_START["$_pg"]="$_ib"

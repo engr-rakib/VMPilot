@@ -96,6 +96,16 @@ TF_DIR="${ROOT_DIR}/terraform"
 vdir_for() {
   local _r="${ROOT_DIR:-.}"; if [ -d "${_r}/$1/${2##*_}/$2" ]; then echo "$1/${2##*_}/$2"; else echo "$1/$2"; fi
 }
+# Platform routing: Proxmox/OpenShift use their own isolated Terraform roots
+# and state files. vSphere keeps the existing terraform/ root + state names.
+# shellcheck source=scripts/lib/platform.sh
+source "${SCRIPT_DIR}/lib/platform.sh"
+PLATFORM="$(platform_detect "$VCENTER")"
+PLATFORM_ROOT="$(platform_root "$PLATFORM")"
+TF_DIR="${ROOT_DIR}/${PLATFORM_ROOT}"
+PLATFORM_AUTO_TF="$(platform_auto_tfvars "$VCENTER" "$ENV" "$PLATFORM")"
+STATE_FILE="${TF_DIR}/terraform.${VCENTER}.${ENV}.tfstate"
+info "Platform: ${PLATFORM} — root: ${PLATFORM_ROOT} — state: ${STATE_FILE#${ROOT_DIR}/}"
 ENV_DIR="${ROOT_DIR}/$(vdir_for deploy "$VCENTER")/${ENV}"
 # Per-VM pipeline log: EVERY STEP marker of EVERY run appends here (host-side
 # lifecycle history, under .cache/pipelines — not next to the tfvars).
@@ -710,11 +720,19 @@ lan_up() {
     _configured_ip="$(grep -oE 'ip_address[[:space:]]*=[[:space:]]*"[0-9.]+"' "$CONFIG_FILE" | grep -oE '[0-9.]+' | head -n1 || true)"
   fi
   local _timeout_sec="${VMPILOT_GUEST_IP_TIMEOUT:-120}"
-  local _max_ip_attempts=$(( _timeout_sec / 5 ))
-  [ "$_max_ip_attempts" -lt 6 ] && _max_ip_attempts=6
+  # Wall-clock deadline (not iteration count): each probe iteration can take
+  # ~12s (tcp 1s + ping 1s + govc wait 5s + sleep 5s), so counting iterations
+  # overshot a nominal 120s budget to ~294s. Deadline bounds real elapsed time.
+  local _deadline=$(( $(date +%s) + _timeout_sec ))
+  local _attempt=0
 
   pstep deploy-vm guest-ip start "waiting for VMware guest IPv4 (timeout ${_timeout_sec}s)"
-  while [ "$_i" -lt "$_max_ip_attempts" ]; do
+  while [ "$(date +%s)" -lt "$_deadline" ]; do
+    # Progress line EVERY iteration (~every 10s): stdout keeps growing so the
+    # WebUI CLI watcher (90s STALE_MS) can never falsely settle this live wait
+    # as killed. Wall-clock deadline above bounds the total wait.
+    _attempt=$(( _attempt + 1 ))
+    echo ":: LAN: waiting for IPv4 (${VM_NAME}) attempt=${_attempt} elapsed=$(( $(date +%s) - (_deadline - _timeout_sec) ))s remaining=$(( _deadline - $(date +%s) ))s"
     # 1. Fast path: if configured static IP is already reachable on port 22 or responds to ping
     if [ -n "$_configured_ip" ]; then
       if timeout 1 bash -c "</dev/tcp/${_configured_ip}/22" 2>/dev/null || ping -c 1 -W 1 "$_configured_ip" >/dev/null 2>&1; then
@@ -929,6 +947,65 @@ lan_up() {
   return "${_HARDEN_FAILED:-0}"
 }
 
+# ─── Platform LAN/hardening handoff ───────────────────────────────────────
+# vSphere keeps the existing govc/Tools/offline-boot path. Proxmox/OpenShift
+# have no VMware Tools; their cloud-init user-data carries the same hardening
+# policy, so these helpers only wait for the guest and execute the delivered
+# hardening script where SSH is available.
+proxmox_lan_up() {
+  local ip key ssharr i=0 st
+  ip="$(grep -oE 'ip_address[[:space:]]*=[[:space:]]*"[0-9.]+"' "$CONFIG_FILE" | grep -oE '[0-9.]+' | head -1 || true)"
+  [ -n "$ip" ] || { warn "Proxmox: no ip_address in ${CONFIG_FILE}; skipping LAN wait"; pstep deploy-vm lan-connect skip "no-ip"; return 0; }
+  ssharr=(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10)
+  for key in "${VMPILOT_SSH_KEY_FILE:-}" "$HOME/.ssh/id_ed25519" /app/data/ssh/id_ed25519 /root/.ssh/id_ed25519; do
+    [ -n "$key" ] && [ -f "$key" ] && { ssharr+=(-i "$key"); break; }
+  done
+  pstep deploy-vm lan-connect start "waiting for Proxmox guest SSH (${ip})"
+  while [ "$i" -lt 120 ]; do
+    if "${ssharr[@]}" "ubuntu@${ip}" 'true' >/dev/null 2>&1; then break; fi
+    sleep 5; i=$((i+1))
+  done
+  if [ "$i" -ge 120 ]; then
+    error "Proxmox: guest SSH not reachable at ${ip} after 10 min"
+    pstep deploy-vm lan-connect fail "ssh-timeout"
+    return 1
+  fi
+  ok "Proxmox guest SSH reachable: ${ip}"
+  pstep deploy-vm lan-connect done "${ip}"
+  if "${ssharr[@]}" "ubuntu@${ip}" 'test -x /etc/vmpilot/hardening.sh' >/dev/null 2>&1; then
+    pstep deploy-vm hardening start "running /etc/vmpilot/hardening.sh"
+    if "${ssharr[@]}" "ubuntu@${ip}" 'sudo /etc/vmpilot/hardening.sh' >/tmp/vmpilot-prox-hardening.log 2>&1; then
+      ok "Proxmox hardening complete"
+      pstep deploy-vm hardening done ""
+    else
+      warn "Proxmox hardening failed — see /tmp/vmpilot-prox-hardening.log"
+      pstep deploy-vm hardening fail "see-log"
+      return 3
+    fi
+  else
+    warn "Proxmox: /etc/vmpilot/hardening.sh not present; cloud-init policy was delivered/ignored"
+    pstep deploy-vm hardening skip "not-delivered"
+  fi
+  pstep deploy-vm checks done "proxmox"
+  return 0
+}
+
+openshift_lan_up() {
+  pstep deploy-vm lan-connect skip "openshift-cloud-init"
+  pstep deploy-vm hardening skip "openshift-cloud-init"
+  pstep deploy-vm checks done "openshift"
+  warn "OpenShift: cloud-init/user-data runs inside the KubeVirt guest; no LAN step required."
+  return 0
+}
+
+platform_lan_up() {
+  case "$PLATFORM" in
+    proxmox) proxmox_lan_up ;;
+    openshift) openshift_lan_up ;;
+    *) lan_up ;;
+  esac
+}
+
 # ─── Credentials ──────────────────────────────────────────────────────────
 # Trap BEFORE decrypt: no window where Ctrl-C leaves plaintext on disk.
 # Same trap covers --lan-up (multi-minute SSH waits).
@@ -944,7 +1021,7 @@ trap 'cleanup' EXIT
 if [ "$LANUP_ONLY" = true ]; then
   LANUP_SKIP_GATE=true
   bash "$DECRYPT_SCRIPT" "$VCENTER" "$ENV"
-  lan_up; _lan_rc=$?
+  platform_lan_up; _lan_rc=$?
   bash "$DECRYPT_SCRIPT" "$VCENTER" "$ENV" --clean
   if [ "$_lan_rc" = "3" ]; then
     error "LAN is up but hardening FAILED for ${VM_NAME} — marker: .cache/state/${VCENTER}/${ENV:-?}/.hardening-${VM_NAME}.failed. Re-run --lan-up after fixing SSH, or run hardening manually."
@@ -954,8 +1031,7 @@ fi
 bash "$DECRYPT_SCRIPT" "$VCENTER" "$ENV"
 
 # ─── Terraform ────────────────────────────────────────────────────────────
-VAR_FILE="${COMBINED#${ROOT_DIR}/}"
-[ -z "${VAR_FILE##deploy/*}" ] && VAR_FILE="../${VAR_FILE}"
+VAR_FILE="$(realpath --relative-to="$TF_DIR" "$COMBINED" 2>/dev/null || printf '%s' "${COMBINED#${ROOT_DIR}/}")"
 
 # User-group policy (OS access per group). Loaded if present — an extra
 # -var-file so terraform's `user_groups` map comes straight from the policy
@@ -964,28 +1040,53 @@ VAR_FILE="${COMBINED#${ROOT_DIR}/}"
 ROLES_FILE="${ROOT_DIR}/$(vdir_for secure "$VCENTER")/${ENV}/user-groups.tfvars"
 ROLES_ARGS=()
 if [ -f "$ROLES_FILE" ]; then
-  ROLES_VAR="${ROLES_FILE#${ROOT_DIR}/}"
-  [ -z "${ROLES_VAR##secure/*}" ] && ROLES_VAR="../${ROLES_VAR}"
+  ROLES_VAR="$(realpath --relative-to="$TF_DIR" "$ROLES_FILE" 2>/dev/null || printf '%s' "${ROLES_FILE#${ROOT_DIR}/}")"
   ROLES_ARGS+=( -var-file="${ROLES_VAR}" )
   info "User-group policy: ${ROLES_VAR}"
 fi
 
-# Per-vCenter+env state: terraform/terraform.<vcenter>.<env>.tfstate —
-# isolates VMs per vCenter+env, so each combo can target a DIFFERENT vCenter
-# without state conflicts.
-STATE_FILE="${TF_DIR}/terraform.${VCENTER}.${ENV}.tfstate"
+# State path was resolved by platform detection above (isolated per platform).
 info "State file: ${STATE_FILE#${ROOT_DIR}/}"
 
-# Target the VM module only. IPAM resolution is done from the config files
-# (source of truth) by next_free_ip.sh — no persist-file resources to target.
-TARGETS=(
-  "module.vm[\"${VM_NAME}\"]"
-)
+# Scope a single VM with the root's target_vms filter. This avoids
+# Terraform -target quoting issues for for_each resources and keeps the
+# other env VMs untouched.
+case "$PLATFORM" in
+  proxmox)
+    TARGETS=(
+      "proxmox_virtual_environment_vm[\"${VM_NAME}\"]"
+    )
+    ;;
+  openshift)
+    TARGETS=("module.vm[\"${VM_NAME}\"]")
+    ;;
+  *)
+    TARGETS=(
+      "module.vm[\"${VM_NAME}\"]"
+    )
+    ;;
+esac
+
+# Auto-generated platform credentials (proxmox.auto.tfvars / openshift.auto.tfvars)
+# are additional var files; vSphere keeps its existing credentials.auto.tfvars
+# contract via sops-decrypt.sh.
+VAR_ARGS=()
+if [ -n "${PLATFORM_AUTO_TF:-}" ] && [ -f "$PLATFORM_AUTO_TF" ]; then
+  _auto_rel="$(realpath --relative-to="$TF_DIR" "$PLATFORM_AUTO_TF" 2>/dev/null || printf '%s' "${PLATFORM_AUTO_TF#${ROOT_DIR}/}")"
+  VAR_ARGS+=( -var-file="${_auto_rel}" )
+fi
 
 TARGET_ARGS=()
-for t in "${TARGETS[@]}"; do
-  TARGET_ARGS+=( -target="$t" )
-done
+case "$PLATFORM" in
+  proxmox|openshift)
+    # Roots filter with target_vms; no -target quoting issue.
+    ;;
+  *)
+    for t in "${TARGETS[@]}"; do
+      TARGET_ARGS+=( -target="$t" )
+    done
+    ;;
+esac
 
 # Scope the IPAM data source to the targeted VM only. `-target` prunes
 # RESOURCES but never data-source reads, so without this every plan in the env
@@ -994,14 +1095,74 @@ done
 # fail the plan for the VM actually being deployed.
 TARGET_VM_ARGS=( -var="target_vms=[\"${VM_NAME}\"]" )
 
+# Resolve Proxmox placement/template before Terraform. Terraform requires
+# node_name and numeric template_vm_id; the config may only carry a template
+# name/blank host. If they cannot be resolved from explicit values or live
+# inventory, stop with an actionable error instead of letting Terraform print
+# "No value for required variable".
+PROXY_EXTRA_ARGS=()
+if [ "$PLATFORM" = "proxmox" ]; then
+  _node="${PVE_NODE:-$(cfg_topval node_name)}"
+  _tid="${PVE_TEMPLATE_ID:-$(cfg_topval template_vm_id)}"
+  _host="$(cfg_innerval host)"
+  _template="$(cfg_topval template)"
+  # cfg_innerval/cfg_topval can return separator artefacts for empty values.
+  case "$_node" in
+    ""|","|*[!A-Za-z0-9._-]*) _node="" ;;
+  esac
+  case "$_host" in
+    ""|","|*[!A-Za-z0-9._-]*) _host="" ;;
+  esac
+  [ -n "$_host" ] && _node="$_host"
+  case "$_tid" in
+    ""|","|*[!0-9]*) _tid="" ;;
+  esac
+
+  _inventory=""
+  if [ -z "$_node" ] || { [ -z "$_tid" ] && [ -n "$_template" ]; }; then
+    _inventory="$(bash "$SCRIPT_DIR/proxmox-inventory.sh" "$VCENTER" options 2>/dev/null || true)"
+  fi
+
+  if [ -z "$_node" ]; then
+    _host_count="$(jq -r '.hosts | length' <<<"${_inventory:-{}}" 2>/dev/null || printf '0')"
+    if [ "$_host_count" = "1" ]; then
+      _node="$(jq -r '.hosts[0].name // empty' <<<"${_inventory:-{}}" 2>/dev/null || true)"
+    fi
+  fi
+
+  if [ -z "$_tid" ] && [ -n "$_template" ]; then
+    _matches="$(jq -r --arg t "$_template" '[.templates[]? | select(.name == $t) | .vmid] | join(",")' <<<"${_inventory:-{}}" 2>/dev/null || true)"
+    if [ -n "$_matches" ]; then
+      if [[ "$_matches" == *,* ]]; then
+        error "Ambiguous Proxmox template '${_template}': VMIDs ${_matches}. Set PVE_TEMPLATE_ID explicitly."
+        exit 2
+      fi
+      _tid="$_matches"
+    fi
+  fi
+
+  if [ -z "$_node" ] || ! [[ "$_tid" =~ ^[0-9]+$ ]]; then
+    error "Proxmox deploy blocked: placement/template unresolved."
+    error "  node_name='${_node:-}'  template_vm_id='${_tid:-}'  template='${_template:-}'  host='${_host:-}'"
+    if [ -n "$_inventory" ]; then
+      info "Inventory: hosts=$(jq -r '[.hosts[]?.name] | join(",")' <<<"${_inventory}" 2>/dev/null || echo '?') templates=$(jq -r '.templates | length' <<<"${_inventory}" 2>/dev/null || echo '?') vms=$(jq -r '.vms | length' <<<"${_inventory}" 2>/dev/null || echo '?')"
+    fi
+    error "Set node_name/template_vm_id in the config, or export PVE_NODE/PVE_TEMPLATE_ID, or create/select the template on ${_node:-the Proxmox node}."
+    exit 2
+  fi
+
+  PROXY_EXTRA_ARGS+=( -var="node_name=${_node}" -var="template_vm_id=${_tid}" )
+  info "Proxmox placement: node=${_node} template_vm_id=${_tid}"
+fi
+
 if [ "$MODE" = "plan" ]; then
   info "Planning: ${VM_NAME}"
   pstep deploy-vm plan start
   _PLAN_LOG="$(mktemp "/tmp/vmpilot-plan-XXXXXX.log")"
   set +e
-  terraform -chdir="$TF_DIR" plan -compact-warnings \
+  terraform -chdir="$TF_DIR" plan -input=false -compact-warnings \
     -state="${STATE_FILE}" \
-    -var-file="${VAR_FILE}" "${ROLES_ARGS[@]}" "${TARGET_ARGS[@]}" "${TARGET_VM_ARGS[@]}" 2>&1 | tee "${_PLAN_LOG}"
+    -var-file="${VAR_FILE}" "${VAR_ARGS[@]}" "${ROLES_ARGS[@]}" "${TARGET_ARGS[@]}" "${TARGET_VM_ARGS[@]}" ${PROXY_EXTRA_ARGS[@]+"${PROXY_EXTRA_ARGS[@]}"} 2>&1 | tee "${_PLAN_LOG}"
   _TF_RC=${PIPESTATUS[0]}
   set -e
   if [ "${_TF_RC}" -ne 0 ]; then
@@ -1039,9 +1200,9 @@ else
   set +e
   # 30-min cap: a hung vSphere task (datastore/array stall) must not hold the
   # job forever — timeout kills it, rc=124 maps to a clear marker below.
-  timeout 1800 terraform -chdir="$TF_DIR" apply -auto-approve -compact-warnings \
+  timeout 1800 terraform -chdir="$TF_DIR" apply -auto-approve -input=false -compact-warnings \
     -state="${STATE_FILE}" \
-    -var-file="${VAR_FILE}" "${ROLES_ARGS[@]}" "${TARGET_ARGS[@]}" "${TARGET_VM_ARGS[@]}" 2>&1 | tee "${_APPLY_LOG}"
+    -var-file="${VAR_FILE}" "${VAR_ARGS[@]}" "${ROLES_ARGS[@]}" "${TARGET_ARGS[@]}" "${TARGET_VM_ARGS[@]}" ${PROXY_EXTRA_ARGS[@]+"${PROXY_EXTRA_ARGS[@]}"} 2>&1 | tee "${_APPLY_LOG}"
   _TF_RC=${PIPESTATUS[0]}
   set -e
   if [ "${_TF_RC}" -ne 0 ]; then
@@ -1111,7 +1272,7 @@ else
     info "LAN left disconnected (--no-lan) — bring it up later: bash scripts/deploy-vm.sh ${VCENTER} ${ENV} ${VM_NAME} --lan-up"
     pstep deploy-vm pipeline skip "no-lan"
   else
-    if lan_up; then
+    if platform_lan_up; then
       ok "LAN + hardening complete: ${VM_NAME}"
       pstep deploy-vm pipeline done
     else

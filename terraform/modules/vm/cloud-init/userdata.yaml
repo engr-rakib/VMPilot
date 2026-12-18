@@ -73,6 +73,7 @@ write_files:
               addresses: ${jsonencode(net.dns_servers)}
 %{ endif ~}
 %{ endfor ~}
+    permissions: '0600'
 %{ if length(extra_users) > 0 }
   - path: /etc/vmpilot-access.md
     content: |
@@ -113,7 +114,7 @@ ${indent(6, format("\n%s", access_manifest))}
       ${indent(6, hardening_script)}
     permissions: '0750'
 
-bootcmd:bootcmd:
+bootcmd:
   - systemctl mask systemd-networkd-wait-online.service 2>/dev/null || true
   - swapoff /swapfile 2>/dev/null || true
   - sed -i '\|/swapfile|d' /etc/fstab 2>/dev/null || true
@@ -152,7 +153,18 @@ resize_rootfs: true
 # VM-ready is never slowed by archive fetches.
 
 runcmd:
-  - netplan apply
+  # Defensive network setup BEFORE netplan apply (idempotent, offline-safe):
+  #  - drop competing netplan files the template may ship (50-cloud-init.yaml,
+  #    00-installer-config.yaml, ...) so only 01-static.yaml shapes the NIC;
+  #  - stop NetworkManager if present so it cannot hijack e* from networkd
+  #    (renderer: networkd is ignored while NM manages the interface);
+  #  - make sure systemd-networkd is unmasked/enabled/running.
+  - |
+    find /etc/netplan -maxdepth 1 -type f -name '*.yaml' ! -name '01-static.yaml' -delete 2>/dev/null || true
+    systemctl disable --now NetworkManager 2>/dev/null || true
+    systemctl unmask systemd-networkd 2>/dev/null || true
+    systemctl enable --now systemd-networkd 2>/dev/null || true
+  - netplan generate && netplan apply
   # Guest pipeline marker (YAML-safe printf form — no ": " in source; output
   # keeps the ":: STEP " contract; fetched post-LAN into the deploy log).
   - printf '%s STEP %s done %s ts=%s\n' "::" "provision:network" "$(ip -4 addr show scope global 2>/dev/null | grep -oP 'inet \K[0-9./]+' | head -1)" "$(date +%s)"

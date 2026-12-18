@@ -20,7 +20,7 @@ export DEBIAN_FRONTEND=noninteractive
 # ═══ SECTION 0 — DECISIONS (edit values only; commands below use them) ═══
 FIREWALL="ufw"              # "ufw" or "firewalld"
 PORTS="80 443 8080 8443 6379 6160 6162 6163 10808 15672 9100"  # ssh/22 always kept
-NTP1="pool.ntp.org"
+NTP1=""  # empty = Tier-1 DEFAULT_NTP1 (vm-defaults.conf) wins; fallback pool.ntp.org in resolution block
 NTP2=""
 TIMEZONE="Asia/Dhaka"
 SUDO_ADMIN_USERS=""         # Sudo-privileged Server Team Administrators (space-separated)
@@ -42,13 +42,13 @@ AUDITD_ENABLED="true"       # CIS 4.1: Host system audit daemon
 PASS_MAX_DAYS="90"          # CIS 5.4.1.1: Password expiration days (0 = no expiry)
 PASS_MIN_LEN="12"           # CIS 5.4.1: Password minimum length
 UNATTENDED_SECURITY_UPDATES="false" # Automatic security patch baseline
-NE_REPO="https://repo.internal:8443/repository/node_exp"   # internal repo base (set yours)
+NE_REPO=""   # empty = Tier-1 DEFAULT_NE_REPO (vm-defaults.conf) wins   # internal repo base (set yours)
 NE_VERSION="1.12.1"         # must match the tarball in the repo above
 CLAMAV="false"              # "true" = file/mail servers only
 SELINUX_TOOLS="no"          # "yes" = opt-in SELinux userspace tools (Ubuntu default is AppArmor)
 # Network Isolation & Block-Wise Accessibility
 SSH_ALLOW_CIDRS=""          # Space-separated CIDR blocks allowed to reach SSH (empty = any source)
-ALLOW_CIDR_RULES=""         # Space-separated PORT@CIDR rules (e.g. 9100@192.168.100.110/32 5432@10.20.0.0/24)
+ALLOW_CIDR_RULES=""         # Space-separated PORT@CIDR rules (e.g. 9100@192.0.2.110/32 5432@10.20.0.0/24)
 BLOCK_CIDRS=""              # Space-separated CIDR/IPs explicitly denied
 ICMP_PING_ALLOW="true"      # "true" = allow ping; "false" = drop inbound ICMP echo-request
 OUTBOUND_ISOLATION="false"  # "true" = strict egress deny-by-default (DNS 53, NTP 123 + OUTBOUND_ALLOW_CIDRS only)

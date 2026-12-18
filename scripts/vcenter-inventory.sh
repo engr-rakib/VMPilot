@@ -466,6 +466,12 @@ live)
     echo "{\"ok\":false,\"error\":\"no usable credentials for ${VCENTER}\"}" >&2
     exit 1
   fi
+  # Fail fast instead of serving a stale ~60s cache: a powered-off/unreachable
+  # vCenter must produce live_ok=false + structured connection metadata.
+  if ! govc about -json >/dev/null 2>&1; then
+    echo "{\"ok\":false,\"error\":\"vCenter ${VCENTER} is unreachable or not responding (govc about failed)\"}" >&2
+    exit 1
+  fi
   dc=$(scoped_dc)
   [ -n "$dc" ] && export GOVC_DATACENTER="$dc" || unset GOVC_DATACENTER
 

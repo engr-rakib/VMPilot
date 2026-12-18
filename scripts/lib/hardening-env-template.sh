@@ -41,7 +41,7 @@ CLAMAV=""                   # ClamAV antivirus ("true" / "false")
 SELINUX_TOOLS=""            # SELinux userspace tools ("yes" / "no")
 # Network Isolation & Block-Wise Accessibility Overrides
 SSH_ALLOW_CIDRS=""          # Space-separated CIDR blocks allowed to reach SSH
-ALLOW_CIDR_RULES=""         # Space-separated PORT@CIDR rules (e.g. 9100@192.168.100.110/32)
+ALLOW_CIDR_RULES=""         # Space-separated PORT@CIDR rules (e.g. 9100@192.0.2.110/32)
 BLOCK_CIDRS=""              # Space-separated CIDR/IPs explicitly denied
 ICMP_PING_ALLOW=""          # "true" / "false"
 OUTBOUND_ISOLATION=""       # "true" / "false"

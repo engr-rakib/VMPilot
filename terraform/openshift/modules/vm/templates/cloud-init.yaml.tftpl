@@ -1,0 +1,22 @@
+#cloud-config
+hostname: ${hostname}
+manage_etc_hosts: true
+package_update: true
+packages:
+  - qemu-guest-agent
+
+users:
+${yamlencode(users)}
+
+write_files:
+${length(hardening_script) > 0 ? <<-EOT
+  - path: /etc/vmpilot/hardening.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+${indent(6, hardening_script)}
+  EOT
+  : ""}
+
+runcmd:
+${length(hardening_script) > 0 ? "  - [ bash, /etc/vmpilot/hardening.sh ]" : "  - [ true ]"}

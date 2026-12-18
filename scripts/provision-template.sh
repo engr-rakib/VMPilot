@@ -7,7 +7,7 @@
 # provision-template.sh — build a PRODUCTION golden template VM.
 # Run INSIDE the template-build VM (via vSphere console) AFTER the
 # interactive Ubuntu install (manual partitioning per
-# docs/template_prepare_for_prod/prod_template.md Phase-1/2).
+# docs/template_prepare_for_prod/prod_template_minimal.md Phase-1/2).
 # Idempotent — safe to re-run. Ends with a verification checklist.
 # Phase-10 generalization stays MANUAL (destructive, one-way).
 #
@@ -32,7 +32,7 @@ check() { # check <label> <command...>
   else echo "  [FAIL] $label"; FAIL=$((FAIL+1)); fi
 }
 
-echo "=== 1. Packages (doc Phase-4/4a/4b) ==="
+echo "=== 1. Packages (minimal doc Phase 4) ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq || true
 apt-get install -y open-vm-tools cloud-init cloud-guest-utils lvm2 \
@@ -44,7 +44,7 @@ apt-get install -y open-vm-tools cloud-init cloud-guest-utils lvm2 \
 # NOTE: policycoreutils/selinux-* intentionally NOT here (opt-in via policy
 # SELINUX_TOOLS; Ubuntu best practice = AppArmor). ufw ships with the OS.
 
-echo "=== 2. node_exporter binary (doc Phase-4a) ==="
+echo "=== 2. node_exporter binary (minimal doc Customizing/air-gapped) ==="
 if [ ! -f /usr/local/bin/node_exporter ]; then
   VER=1.8.2
   wget -qO /tmp/ne.tar.gz "https://github.com/prometheus/node_exporter/releases/download/v${VER}/node_exporter-${VER}.linux-amd64.tar.gz" \
@@ -53,7 +53,7 @@ if [ ! -f /usr/local/bin/node_exporter ]; then
     && rm -rf /tmp/node_exporter-* /tmp/ne.tar.gz || true
 fi
 
-echo "=== 3. Services (doc Phase-5) ==="
+echo "=== 3. Services (minimal doc Phase 6) ==="
 for s in open-vm-tools cloud-init cloud-init-local cloud-config ssh chrony; do
   systemctl enable "$s" 2>/dev/null || true
 done
@@ -62,30 +62,33 @@ systemctl enable clamav-freshclam 2>/dev/null || true
 systemctl start open-vm-tools ssh chrony 2>/dev/null || true
 systemctl mask systemd-networkd-wait-online.service 2>/dev/null || true
 
-echo "=== 4. Cloud-init VMware datasource (doc Phase-5a) ==="
-cat > /etc/cloud/cloud.cfg.d/99-vmware-guestinfo.cfg <<'EOF'
-# Cloud-init will read metadata/userdata/network from VMware GuestInfo
-datasource_list: ['VMware', 'NoCloud', 'ConfigDrive', 'None']
+echo "=== 4. Cloud-init VMware datasource (minimal doc Phase 5) ==="
+# Ubuntu 24.04 Subiquity installer overrides silently break DataSourceVMware
+# static networking — remove them all, then write the ONE authoritative cfg:
+rm -f /etc/cloud/cloud.cfg.d/99-installer.cfg \
+      /etc/cloud/cloud.cfg.d/subiquity-disable-cloudinit-networking.cfg \
+      /etc/cloud/cloud.cfg.d/50-curtin-networking.cfg \
+      /etc/cloud/cloud.cfg.d/10_vmware_ds.cfg \
+      /etc/cloud/cloud.cfg.d/99-vmware-guestinfo.cfg
+cat > /etc/cloud/cloud.cfg.d/99-vmware-datasource.cfg <<'EOF'
+# Cloud-init reads metadata/userdata from VMware GuestInfo (base64 by Terraform)
+datasource_list: [ VMware, None ]
 datasource:
   VMware:
     vmware_customization: false
     allow_raw_data: true
-EOF
-cat > /etc/cloud/cloud.cfg.d/10_vmware_ds.cfg <<'EOF'
-datasource:
-  VMware:
-    vmware_customization: false
-    allow_raw_data: true
+network:
+  config: enabled
 EOF
 
-echo "=== 5. Time (doc Phase-6a/6b) ==="
+echo "=== 5. Time (chrony/NTP — script baseline) ==="
 grep -q "ntp1.waltonbd.com" /etc/chrony/chrony.conf 2>/dev/null || {
   printf 'server ntp1.waltonbd.com iburst\nserver ntp2.waltonbd.com iburst\n' >> /etc/chrony/chrony.conf
 }
 timedatectl set-timezone Asia/Dhaka 2>/dev/null || true
 systemctl restart chrony 2>/dev/null || true
 
-echo "=== 6. SSH baseline (doc Phase-7) ==="
+echo "=== 6. SSH baseline (script baseline) ==="
 [ -f /etc/ssh/sshd_config.vmpilot-bak ] || cp /etc/ssh/sshd_config /etc/ssh/sshd_config.vmpilot-bak 2>/dev/null || true
 printf '%s\n' 'PermitRootLogin yes' 'PasswordAuthentication yes' 'PubkeyAuthentication yes' 'KbdInteractiveAuthentication yes' 'UseDNS no' 'X11Forwarding no' 'MaxAuthTries 3' 'ClientAliveInterval 300' 'ClientAliveCountMax 2' > /etc/ssh/sshd_config.d/99-vmpilot-base.conf
 sshd -t && systemctl restart ssh || echo "  [WARN] sshd config invalid — restored backup path kept"
@@ -126,7 +129,8 @@ check "firewalld present" command -v firewall-cmd
 check "node_exporter present" test -f /usr/local/bin/node_exporter
 check "jq present" command -v jq
 check "wait-online masked" bash -c '! systemctl status systemd-networkd-wait-online.service 2>/dev/null | grep -q "active (running)"'
-check "VMware datasource" bash -c "grep -q VMware /etc/cloud/cloud.cfg.d/99-vmware-guestinfo.cfg"
+check "VMware datasource" bash -c "grep -q VMware /etc/cloud/cloud.cfg.d/99-vmware-datasource.cfg"
+check "subiquity blockers gone" bash -c "! ls /etc/cloud/cloud.cfg.d/99-installer.cfg /etc/cloud/cloud.cfg.d/subiquity-disable-cloudinit-networking.cfg 2>/dev/null"
 check "GRUB menu <=1s" bash -c "grep -q '^GRUB_TIMEOUT=1' /etc/default/grub"
 check "GRUB recordfail <=1s" bash -c "grep -q '^GRUB_RECORDFAIL_TIMEOUT=1' /etc/default/grub"
 check "terraform sudoers" sudo -l -U terraform

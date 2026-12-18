@@ -25,7 +25,11 @@ output "vms" {
 
 output "vm_names" {
   description = "VM Names"
-  value       = [for k, vm in module.vm : vm.name]
+  # tolist(): serializes as ["list", "string"] instead of a fixed-length
+  # ["tuple", N x "string"]. A tuple type cached at full module length
+  # panics go-cty (unmarshalTuple slice bounds) when a targeted apply
+  # (-target=module.vm[...]) persists a shorter value — serial 717.
+  value = tolist([for k, vm in module.vm : vm.name])
 }
 
 output "vm_ip_addresses" {

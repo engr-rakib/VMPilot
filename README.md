@@ -85,13 +85,13 @@ keys, and even keeping your config file in sync with reality.
 | 🌐 **Multi-vCenter Support** | dev / prod / staging on *different* vCenters, zero conflicts |
 | 🛡️ **Config Guard** | Broken configs fail fast; keys auto-fix; IPs auto-sync |
 | 🔐 **Security First** | Credentials encrypted with SOPS + Age; plaintext never persists |
-| 🔒 **Two-Phase OS Hardening** | Cloud-init delivery + live SSH run + 19 automated `CHECK` probes |
+| 🔒 **Two-Phase OS Hardening** | Cloud-init delivery + live SSH run + automated `CHECK` verification probes |
 | 👥 **Linux Guest RBAC** | Per-environment role union (`admin`/`app`/`db`/`readonly`) + `/var/log/sudo.log` |
 | 💾 **Auto Backup** | Project backup / restore with rotation in 2 commands |
 | 🛡️ **Safe Destroy** | `destroy.sh` with state backup, W4 state removal, and W5 `govc vm.destroy` |
 | 📈 **Monitoring Ready** | Optional node_exporter + cloud-init status tracking |
 | 🚫 **Duplicate IP Guard** | Two VMs with the same IP → deployment is blocked |
-| 🧪 **Pre-Flight Safety Gates** | Declared IP subnet CIDR validation + 300s reboot-tolerant SSH gate |
+| 🧪 **Pre-Flight Safety Gates** | Declared IP subnet CIDR validation + reboot-tolerant SSH gate |
 | 📜 **Audit Trail** | Full Terraform state + backup history + deploy logs |
 
 ---
@@ -132,7 +132,7 @@ keys, and even keeping your config file in sync with reality.
 │   2. OS partitions → LVM created (/, /var, swap…)                │
 │   3. Data disks detected → VG → LV → mounted                     │
 │   4. Users created → SSH key injected → RBAC applied             │
-│   5. Two-phase hardening script executed + 19 CHECK probes       │
+│   5. Two-phase hardening script executed + automated CHECK verification probes       │
 │   6. Auto-updates disabled (production stability)                │
 │   7. ✅ Ready in ~2–3 minutes                                    │
 └───────────────────────────────────────────────────────────────────┘
@@ -194,8 +194,8 @@ bash scripts/deploy-vm.sh <vcenter> <env> <vm-name>
 │      ├─ IPAM      next_free_ip.sh → first free address
 │      ├─ CLONE     from hardened template (prevent_destroy = true)
 │      ├─ GUESTINFO inject cloud-init payload (base64, via vApp)
-│      └─ GATE      SSH poll (15 x 20s = 300s) + auto ICMP diagnostic
-├─ 8  Execute OS hardening script (/etc/vmpilot/hardening.sh) + 19 CHECKs
+│      └─ GATE      SSH readiness gate (reboot-tolerant poll) + auto ICMP diagnostic
+├─ 8  Execute OS hardening script (delivered via userdata) + automated CHECK probes
 ├─ 9  Cleanup — decrypted creds removed, even on failure     (trap)
 ├─ 10 IP auto-sync — rewrite config ip_address + filename    (R3)
 └─ 11 Report the assigned IP
@@ -306,7 +306,7 @@ VMPilot applies a resilient two-phase hardening model:
 
 1. **Phase 1 (Offline Cloud-Init Delivery)**: Cloud-init writes the hardening script into `/etc/vmpilot/hardening.sh` during first boot.
 2. **Phase 2 (Online SSH Execution)**: The deployment pipeline triggers execution over SSH, running CIS-aligned kernel sysctl tuning, SSH daemon hardening, firewall policies, and panic dump configurations.
-3. **19 Automated Verification Probes**: The script runs 19 granular `CHECK` probes (SSH root disable, password auth disable, core dump restrictions, IPv4 forwarding, `/tmp` mount options, and system auditing). If network interface issues occur, `--lan-up` fallback recovery prevents lockouts.
+3. **Automated Verification Probes**: The hardening script runs automated `CHECK` probes (users, chrony tracking, firewall, sshd config, sysctl hardening file, auditd, sudo-audit logging). If network interface issues occur, `--lan-up` fallback recovery prevents lockouts.
 
 ---
 
@@ -314,7 +314,7 @@ VMPilot applies a resilient two-phase hardening model:
 
 User and group access is decoupled from individual VM definitions:
 
-- **Per-Environment User Roles**: Managed via `user-groups.tfvars` with role unions for `admin`, `app`, `db`, and `readonly` groups.
+- **Per-Environment User Roles**: Managed via `secure/<server>/<vcenter>/<env>/user-groups.tfvars` with role unions for `admin`, `app`, `db`, and `readonly` groups.
 - **Access Manifest**: Every VM receives `/etc/vmpilot-access.md` detailing provisioned accounts, public keys, and role assignments.
 - **Command Auditing**: All administrative actions are routed through `sudo` with full command logging written to `/var/log/sudo.log`.
 
@@ -341,7 +341,7 @@ Mistakes are caught **before** they reach vSphere:
 
 - ✅ **Declared IP Subnet CIDR Validation**: The CLI verifies that the target VM's static IP falls strictly within the network's defined subnet CIDR before generating Terraform resources.
 - ✅ **Duplicate IP Guard**: A built-in Terraform `check` block refuses two VMs on the same IP.
-- ✅ **Reboot-Tolerant SSH Gate**: A polling gate (15 attempts × 20s interval = 300s window) waits for cloud-init completion. If 5 consecutive attempts yield key-denied, it bails out early; on timeout, an automated ICMP VLAN diagnostic checks reachability.
+- ✅ **Reboot-Tolerant SSH Gate**: A reboot-tolerant polling gate waits for cloud-init completion. If 5 consecutive attempts yield key-denied, it bails out early; on timeout, an automated ICMP VLAN diagnostic checks reachability.
 - ✅ **Config Blending Guard**: Malformed per-VM files fail fast before synthesis.
 - ✅ **R5 State Reconciliation**: Stale state entries are flagged with warnings, never silently destroyed.
 
@@ -473,7 +473,7 @@ The complete journey — from an empty server to a hardened, production-ready VM
 | 2 | **Prepare the template** | One-time per vCenter: Ubuntu with `open-vm-tools` + cloud-init + VMware GuestInfo, LVM-friendly partitioning | manual |
 | 3 | **Create the config** | Answer prompts → free IP auto-assigned, LVM layout, SSH key, RBAC groups | `create-vm-config.sh` |
 | 4 | **Deploy** | One VM targeted, others untouched — or drop the file and let the loop do it | `deploy-vm.sh` / `deploy-sync.sh` |
-| 5 | **Verify & Harden** | Confirm SSH gate, run OS hardening script, verify 19 CHECK probes | automated during deploy |
+| 5 | **Verify & Harden** | Confirm SSH gate, run OS hardening script, verify automated CHECK probes | automated during deploy |
 | 6 | **Production hardening** | Auto-updates off (default), optional Prometheus `node_exporter` — baked into the deploy | config flags |
 | 7 | **Backup & lifecycle** | Rotating backups, safe destroy (`destroy.sh` with state protection) | `backup.sh` / `destroy.sh` |
 
@@ -483,7 +483,7 @@ The complete journey — from an empty server to a hardened, production-ready VM
 - ✅ Static IP + DNS + gateway, no IP conflicts (guarded)
 - ✅ LVM + swap provisioned with a sensible partition layout
 - ✅ SSH-key-only access (no passwords)
-- ✅ 19-point CIS-aligned OS hardening verified
+- ✅ CIS-aligned OS hardening verified with automated CHECK probes (firewall, SSH, audit, time)
 - ✅ Per-environment Linux RBAC and sudo command logging active
 - ✅ Auto-updates disabled for stable, predictable behavior
 - ✅ Optional `node_exporter` running, ready for Prometheus / Grafana
@@ -503,7 +503,9 @@ and Terraform are installed automatically. You do **one** manual configuration
 ```bash
 # 1. Install (clones repo → ~/VMPilot, installs terraform/govc/sops/age,
 #    generates your own age + SSH keys, runs terraform init — everything auto)
-curl -fsSL https://raw.githubusercontent.com/engr-rakib/VMPilot/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/engr-rakib/VMPilot/main/install.sh | bash -s -- --yes
+# (piped stdin auto-selects non-interactive mode; manual alternative:
+#  git clone https://github.com/engr-rakib/VMPilot.git ~/VMPilot && cd ~/VMPilot && bash install.sh --yes)
 
 # 2. THE ONLY CONFIG — onboard YOUR vCenter (interactive wizard):
 cd ~/VMPilot
@@ -560,14 +562,34 @@ bash scripts/backup.sh <project-root> /backups
 
 ---
 
+## 🧭 Multi-Platform Routing (vSphere / Proxmox / OpenShift)
+
+VMPilot separates execution by platform. A target's platform is detected from `platform = "..."` in its inventory, from an explicit `pve_prox`/`prox_*`/`openshift`/`ocp_*` target name, or from the `prox/*`/`openshift/*` path hint; otherwise it defaults to `vsphere`.
+
+| Platform | Root | State | Decrypted auto tfvars |
+|---|---|---|---|
+| `vsphere` | `terraform/` | `terraform/terraform.<target>.<env>.tfstate` | `terraform/credentials.auto.tfvars` + `terraform/vcenter.auto.tfvars` |
+| `proxmox` | `terraform/proxmox/` | `terraform/proxmox/terraform.<target>.<env>.tfstate` | `terraform/proxmox/proxmox.auto.tfvars` |
+| `openshift` | `terraform/openshift/` | `terraform/openshift/terraform.<target>.<env>.tfstate` | `terraform/openshift/openshift.auto.tfvars` |
+
+The vSphere root is legacy and keeps `provider "vsphere"` and `var.vsphere_password`. Proxmox/OpenShift roots must never load that provider. `deploy-vm.sh` and `destroy.sh` now source `scripts/lib/platform.sh`, use the platform root/state, pass `-input=false`, and scope Proxmox/OpenShift with `target_vms` (quoted `-target` resource addresses are rejected for these `for_each` resources). `sops-decrypt.sh` writes per-platform auto tfvars and `--clean` only removes the current platform's files.
+
+Known fixed issues: missing optional credential keys no longer abort decryption; `#` inside quoted passwords is preserved; auto-tfvars paths are resolved relative to the active root; Proxmox/OpenShift no longer pass invalid `-target` strings.
+
+Real Proxmox apply is still blocked until `node_name` and a numeric `template_vm_id` are present and a template exists; the live inventory used for this work shows node `pv1`/cluster `pve` but no VM/template records. See [docs/MULTI-PLATFORM-ROUTING.md](docs/MULTI-PLATFORM-ROUTING.md), [docs/TERRAFORM-ROOTS.md](docs/TERRAFORM-ROOTS.md), and [docs/OPERATIONS-LIFECYCLE.md](docs/OPERATIONS-LIFECYCLE.md).
+
+---
+
 ## 🧰 Tech Stack
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| Terraform | ≥ 1.6 | Infrastructure as Code |
+| Terraform | ≥ 1.6 (installer pins 1.9.8) | Infrastructure as Code |
 | vSphere Provider | ~> 2.16 | VMware API integration |
-| govc | ≥ 0.30 | vSphere CLI for resource selection |
-| SOPS + Age | ≥ 3.8 | Credential encryption |
+| govc | installer-pinned 0.55.1 | vSphere CLI for resource selection |
+| SOPS + Age | installer-pinned SOPS 3.13.3 | Credential encryption |
+| cloud-guest-utils + LVM2 | distro packages | Disk grow + LVM provisioning in guest |
+| Node.js ≥ 20 + SQLite | optional (WebUI only) | Commercial console appliance runtime |
 | Cloud-Init | Built-in | VM bootstrap & configuration |
 | Terragrunt | ≥ 0.55 (optional) | Multi-VM orchestration |
 | Prometheus | opt-in | Monitoring with node_exporter |
@@ -593,58 +615,138 @@ bash scripts/backup.sh <project-root> /backups
 
 ---
 
+## 🧰 Prerequisites (verified against this repo)
+
+| Requirement | Detail | Why |
+|---|---|---|
+| Host OS | Linux (Ubuntu 22.04+ recommended), ~2 GB free disk, `git` | Scripts are bash; state/backups live on disk |
+| Terraform | ≥ 1.6 (installer pins **1.9.8**) | IaC engine |
+| govc | installer-pinned **0.55.1** | vSphere discovery/automation |
+| SOPS + Age | SOPS **3.13.3** pinned by installer | `secure/` credential sealing |
+| Network (host → vCenter) | TCP **443** | vSphere API |
+| Network (host → VM subnet) | ICMP + TCP **22** | IPAM scan + SSH gates |
+| vCenter account | Read + create/delete VMs, clone templates, assign networks; a datacenter/cluster/resource-pool + datastore + port group | Provisioning rights |
+| Golden template | Ubuntu 24.04, cloud-init + open-vm-tools, LVM `vg_os` with free extents | Clone source (see template guide) |
+| Optional WebUI host | Docker Compose; publishes **80/443** | Commercial appliance only |
+
+`bash install.sh` installs/verifies Terraform, govc, SOPS, Age, jq and
+generates keys idempotently (`--yes` unattended, `--no-init`, `--latest`).
+Air-gapped honesty: **guest first-boot is fully offline** (guestinfo
+static IP, no DHCP/metadata server), but the **host installer needs
+network access** for apt/tool downloads unless your environment pre-seeds
+them — there is no offline host-installer bundle in this repo. `[VERIFY]`
+with your platform team if your site mandates fully offline host installs.
+
+## 🔑 Age Key Backup & Team Handover
+
+- Your Age private key lives at `~/.config/sops/age/keys.txt` (bridged to
+  `sops-age/keys.txt` in-repo by `install.sh`). **Losing it means every
+  sealed credential is unrecoverable** — back it up offline (password
+  manager / sealed media) before anything else. It is never committed.
+- New engineer: generate your own key (`age-keygen`), add the **public**
+  key to `.sops.yaml` creation rules, then `sops updatekeys` each
+  `secure/**/credentials.tfvars`. Decryption then works for all keys
+  listed.
+- Never commit decrypted `*.auto.tfvars` (gitignored, auto-purged after
+  deploy) or plaintext credentials.
+
+## 🔄 Update, Upgrade & Rollback
+
+- `git pull` + re-run `bash install.sh --yes` (idempotent) — existing
+  `secure/` files, per-env state (`terraform.<entry>.<env>.tfstate`) and
+  running VMs are untouched; no state migration is performed by pull.
+- Terraform behavior on spec changes: sizing/network edits apply in-place
+  where the provider allows; **template or datastore changes recreate**
+  the VM (`ignore_changes` covers `datastore_id` only, and
+  `prevent_destroy` guards accidental loss). Preview with `--plan` first.
+- Before upgrades, back up: Age private key (critical), `secure/`,
+  `deploy/`, and `terraform/*.tfstate*`. CLI backup: `scripts/backup.sh`.
+  WebUI deployments additionally have the BDR engine (encrypted archives,
+  hot restore) inside the appliance.
+- Rollback = `git checkout <previous-tag/commit>` + re-run `install.sh`;
+  state files are plain JSON and remain readable by older tooling.
+
+## 📈 Multi-VM Provisioning & IPAM Concurrency
+
+- Bulk method: author one `.tfvars` per VM (`create-vm-config.sh`), then
+  `deploy-sync.sh <vcenter> <env>` (no `--vm`) scans and deploys
+  new/changed configs; or loop `deploy-vm.sh` per VM in your own script.
+- `next_free_ip.sh` is **ping-sequential with no locking**: it respects a
+  reserved low range (`RESERVE`, default 30) and scans upward, but
+  parallel runs can race and pick the same candidate. Run bulk creates
+  sequentially (or pre-assign IPs in tfvars) until a locking allocator
+  ships. Duplicate IPs already present in configs are blocked at plan.
+
+---
+
 ## 🖥️ Enterprise Web Console (Commercial Add-On)
 
-VMPilot provides an optional **commercial Enterprise Web Console (`vmpilot-webui/`)** designed for platform engineering teams and enterprise operations that require a web-based operations cockpit alongside the open-source CLI.
+VMPilot provides an optional **commercial Enterprise Web Console (`vmpilot-webui/`)** designed for platform engineering teams and enterprise operations that require a web-based operations cockpit alongside the source-available CLI (custom terms — see `LICENSE`).
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
 │                        VMPILOT ARCHITECTURE                            │
 ├───────────────────────────────────┬────────────────────────────────────┤
-│   OPEN-SOURCE CLI CORE (Free)     │   ENTERPRISE WEB CONSOLE (Paid)    │
+│   SOURCE-AVAILABLE CLI (Free)     │   ENTERPRISE WEB CONSOLE (Paid)    │
 │   • Multi-vCenter Terraform IaC   │   • Full Browser Operations UI     │
-│   • Interactive Shell Wizards     │   • 38-Privilege Granular RBAC     │
-│   • Parallel IPAM & Free-IP Calc  │   • Live SSE Pipeline Streaming    │
+│   • Interactive Shell Wizards     │   • 121-Permission Granular RBAC     │
+│   • Parallel IPAM & Free-IP Calc  │   • Live Socket.IO Pipeline Stream    │
 │   • SOPS-Age Secret Encryption    │   • Fleet Inventory & 30s Metrics  │
-│   • Two-Phase OS Hardening (19)   │   • Multi-Channel Alert Routing    │
+│   • Two-Phase OS Hardening   │   • Multi-Channel Alert Routing    │
 │   • Linux Guest RBAC & Auditing   │   • Veeam-Grade Delta BDR Chains   │
 │   • Safe Destroy & State Guards   │   • DBeaver-Style SQL Console      │
-│   • MIT License (Zero Lock-In)    │   • Proprietary Enterprise License │
+│   • Source-Available License    │   • Proprietary Enterprise License │
 └───────────────────────────────────┴────────────────────────────────────┘
 ```
 
 ### ⚖️ Side-by-Side Feature Comparison
 
-| Capability | Open-Source CLI Core | Enterprise Web Console |
+| Capability | Source-Available CLI Core | Enterprise Web Console |
 | :--- | :---: | :---: |
-| **Licensing** | **Free & Open-Source (MIT)** | **Commercial (Proprietary)** |
+| **Licensing** | **Free CLI (source-available terms, see `LICENSE`)** | **Commercial (Proprietary)** |
 | **Interface** | Terminal CLI / Bash Scripts | Responsive Browser Cockpit |
 | **Multi-vCenter IaC Engine** | Yes | Yes (Underlying Engine) |
-| **SOPS + Age Encryption** | Yes | Yes (Managed via Vault) |
-| **Two-Phase OS Hardening (19 Probes)** | Yes | Yes |
+| **SOPS + Age Encryption** | Yes | Yes (SOPS + Age, same files) |
+| **Two-Stage OS Hardening + CHECK Probes** | Yes | Yes |
 | **Linux Guest RBAC (`/etc/vmpilot-access.md`)** | Yes | Yes |
 | **Safe Decommission (`destroy.sh`)** | Yes | Yes |
-| **Granular UI RBAC (38 Privileges)** | — | Yes (Admin, App, DB, Readonly) |
-| **Real-Time Job Streaming (SSE)** | — | Yes (Live Steps & ANSI Logs) |
+| **Granular UI RBAC (121 Permissions)** | — | Yes (custom roles + scoping) |
+| **Real-Time Job Streaming (Socket.IO)** | — | Yes (Live Steps & ANSI Logs) |
 | **Fleet Inventory & Telemetry** | — | Yes (30s Background Polling) |
 | **Enterprise Alert Routing** | — | Yes (Telegram, Email, WhatsApp, Bell) |
 | **Delta BDR & Hot Restore** | Simple `.tar.gz` | Yes (Delta Chains & SQLite WAL) |
 | **Read-Only SQL Explorer & Query Console** | — | Yes (500-Row Cap & Redaction) |
-| **AI Incident RCA Diagnostics** | — | Yes (Interactive RCA Engine) |
+| **Operations Agent Inspections** | — | Yes (findings queue, approve/deny) |
 
 ### 🚀 Zero-Friction Upgrade Path
 
-The Enterprise Web Console sits directly on top of the open-source CLI. It requires **zero state migration** and introduces **zero vendor lock-in**:
+The Enterprise Web Console sits directly on top of the source-available CLI. It requires **zero state migration** and introduces **zero vendor lock-in**:
 
 1. Obtain the licensed `vmpilot-webui/` package from the author.
 2. Drop `vmpilot-webui/` into your existing VMPilot project root.
-3. Deploy the containerized appliance:
+3. Deploy the containerized appliance with Docker Compose from
+   `vmpilot-webui/` (see its `.env.example` for storage path mappings and
+   `config/secrets.env` for the admin secret/hash):
    ```bash
-   bash install.sh --webui
+   docker compose -f vmpilot-webui/docker-compose.yml up -d --build
    ```
-4. Access your HTTPS operations cockpit at `https://<your-host>:8443`.
+4. Access the HTTPS operations cockpit at `https://<your-host>/`
+   (published ports default to 80/443, overridable in `.env`).
 
 > Both the CLI and Web Console share the exact same configuration files (`deploy/`), encrypted credentials (`secure/`), and Terraform state files (`terraform/`). You can switch between CLI and Web Console at any time.
+
+### ⚙️ WebUI Environment Variables (names & locations — no values)
+
+Applies only with the licensed `vmpilot-webui/` package (not in the public repo; `install.sh --webui` without it exits with guidance).
+
+| Location | Variables | Notes |
+|---|---|---|
+| `vmpilot-webui/.env` (Compose interpolation; template `.env.example`) | `VMPILOT_DIR` (default `../`), `WEBUI_HTTP_PORT` (`80`), `WEBUI_HTTPS_PORT` (`443`), `WEBUI_USER`, `WEBUI_SECRET`, `WEBUI_SESSION_HOURS`, `TERMINAL_UID`/`TERMINAL_GID` (`1001`) | Published ports, project root, terminal user |
+| `vmpilot-webui/.env` (optional) | `VMPILOT_FQDN` (nginx `server_name`; unset = `_`, no canonical redirect), `VMPILOT_LICENSE_DOMAIN`, `VMPILOT_MAX_BACKUP_UPLOAD_MB` (`2048`), `WEBUI_BASE_URL`, `WEBUI_DEBUG_TOKEN` (empty = disabled) | FQDN/TLS host, license domain binding, upload cap, dedicated debug token |
+| `vmpilot-webui/.env` (storage path mappings only) | `WEBUI_DATA_HOST_DIR` (`./data`), `WEBUI_LOG_HOST_DIR` (`./data/jobs`), `WEBUI_BACKUP_HOST_DIR` (`../backups`); container overrides `WEBUI_DATA_DIR` (`/app/data`), `WEBUI_LOG_DIR`, `WEBUI_BACKUP_DIR` | Host→container mounts; leave unset for defaults |
+| `vmpilot-webui/config/secrets.env` (mounted read-literally at `/run/secrets/webui.env`; template `config/secrets.env.example`) | `WEBUI_PASS_HASH` only | bcrypt admin hash — **never** put in Compose `.env`/`environment:` (`$` interpolation corrupts hashes); `WEBUI_SECRETS_FILE=/run/secrets/webui.env` is set in Compose |
+
+Hardening opt-outs (default secure): `VMPILOT_SSH_INSECURE=1` re-enables legacy SSH host-key acceptance; `VMPILOT_SMTP_ALLOW_INSECURE_TLS=1` skips SMTP TLS verification. All other server variables (`NODE_ENV`, `WEBUI_FRONTEND_DIR`, `WEBUI_SSH_USER`/`WEBUI_SSH_KEY`, backup/DR remote settings) have safe in-code/Compose defaults — see `vmpilot-webui/docker-compose.yml` and `.env.example`.
 
 ### 💼 Commercial Licensing & Inquiries
 
